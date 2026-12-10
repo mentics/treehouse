@@ -148,6 +148,84 @@ func TestResolveSubmoduleRepoDir(t *testing.T) {
 	}
 }
 
+// With extensions.worktreeConfig on, a linked worktree of an absorbed
+// submodule inherits the main checkout's relative core.worktree and resolves
+// it to the Git directory itself. Treehouse's worktrees must not.
+func TestSubmoduleWorktreesBindToThemselvesWithWorktreeConfig(t *testing.T) {
+	base := t.TempDir()
+	subRemote := filepath.Join(base, "sub-remote.git")
+	subDir := filepath.Join(base, "sub")
+	superDir := filepath.Join(base, "super")
+
+	mustGit(t, "", "init", "--bare", "--initial-branch=main", subRemote)
+	mustGit(t, "", "clone", subRemote, subDir)
+	mustGit(t, subDir, "config", "user.email", "test@test.com")
+	mustGit(t, subDir, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(subDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, subDir, "add", ".")
+	mustGit(t, subDir, "commit", "-m", "initial")
+	commit := strings.TrimSpace(gitOutput(t, subDir, "rev-parse", "HEAD"))
+	mustGit(t, subDir, "push", "origin", "main")
+
+	mustGit(t, "", "init", "--initial-branch=main", superDir)
+	mustGit(t, superDir, "config", "user.email", "test@test.com")
+	mustGit(t, superDir, "config", "user.name", "Test")
+	mustGit(t, superDir, "-c", "protocol.file.allow=always", "submodule", "add", subRemote, "libfoo")
+	mustGit(t, superDir, "commit", "-m", "add submodule")
+
+	backing, err := ResolveSubmoduleRepoDir(superDir, "libfoo")
+	if err != nil {
+		t.Fatalf("ResolveSubmoduleRepoDir: %v", err)
+	}
+	if got := strings.TrimSpace(gitOutput(t, backing, "config", "--get", "core.worktree")); got == "" {
+		t.Fatal("expected the absorbed submodule to keep core.worktree in its shared config")
+	}
+	mustGit(t, backing, "config", "extensions.worktreeConfig", "true")
+
+	assertBound := func(wt string) {
+		t.Helper()
+		want, _ := canonicalPath(wt)
+		top, _ := canonicalPath(strings.TrimSpace(gitOutput(t, wt, "rev-parse", "--show-toplevel")))
+		if top != want {
+			t.Fatalf("Git in %s uses %s as its working tree", wt, top)
+		}
+		if _, err := os.Stat(filepath.Join(wt, "README.md")); err != nil {
+			t.Fatalf("expected README.md checked out in %s: %v", wt, err)
+		}
+		if status := strings.TrimSpace(gitOutput(t, wt, "status", "--porcelain")); status != "" {
+			t.Fatalf("expected a clean worktree in %s, got:\n%s", wt, status)
+		}
+	}
+
+	wtPath := filepath.Join(base, "slot", "libfoo")
+	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddWorktreeAtRef(backing, wtPath, commit); err != nil {
+		t.Fatalf("AddWorktreeAtRef: %v", err)
+	}
+	assertBound(wtPath)
+	if _, err := os.Stat(filepath.Join(backing, "README.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected no checked-out file in the Git directory, stat err = %v", err)
+	}
+
+	// A slot made before the extension mattered is repaired when it is reset.
+	oldSlot := filepath.Join(base, "old-slot", "libfoo")
+	mustGit(t, backing, "worktree", "add", "--no-checkout", "--detach", oldSlot, commit)
+	if err := ResetWorktreeToRef(oldSlot, commit); err != nil {
+		t.Fatalf("ResetWorktreeToRef: %v", err)
+	}
+	assertBound(oldSlot)
+
+	// The main checkout is untouched.
+	main, _ := canonicalPath(filepath.Join(superDir, "libfoo"))
+	if top, _ := canonicalPath(strings.TrimSpace(gitOutput(t, filepath.Join(superDir, "libfoo"), "rev-parse", "--show-toplevel"))); top != main {
+		t.Fatalf("main checkout resolves to %s", top)
+	}
+}
+
 func mustGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...)

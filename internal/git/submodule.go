@@ -126,14 +126,76 @@ func FetchRepo(repoPath string) error {
 	return err
 }
 
-// AddWorktreeAtRef creates a detached worktree at ref.
+// AddWorktreeAtRef creates a detached worktree at ref. It is added without a
+// checkout and bound to its own directory first (see BindWorktreeToItself), so
+// no file is ever written anywhere but worktreePath.
 func AddWorktreeAtRef(repoPath, worktreePath, ref string) error {
-	_, err := runGit(repoPath, "worktree", "add", "--detach", worktreePath, ref)
-	return err
+	if _, err := runGit(repoPath, "worktree", "add", "--no-checkout", "--detach", worktreePath, ref); err != nil {
+		return err
+	}
+	return ResetWorktreeToRef(worktreePath, ref)
 }
 
-// ResetWorktreeToRef checks out and hard-resets worktreePath to ref without cleaning untracked files.
+// BindWorktreeToItself makes sure Git run in worktreePath works on
+// worktreePath. A submodule's Git directory keeps the main checkout's relative
+// core.worktree in its shared config. Git ignores that setting in linked
+// worktrees, except when extensions.worktreeConfig is on (other tools, such as
+// the Codex app, turn it on): then a linked worktree resolves the relative path
+// from its own Git directory and treats the repository's metadata as its
+// working tree. In that case this worktree gets its own core.worktree.
+func BindWorktreeToItself(worktreePath string) error {
+	want, err := canonicalPath(worktreePath)
+	if err != nil {
+		return err
+	}
+	top, err := runGit(worktreePath, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	if err == nil {
+		if got, cerr := canonicalPath(top); cerr == nil && got == want {
+			return nil
+		}
+	}
+	dirs, err := runGit(worktreePath, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+	if err != nil {
+		return fmt.Errorf("could not identify the Git worktree in %s: %w", worktreePath, err)
+	}
+	parts := strings.Split(dirs, "\n")
+	if len(parts) != 2 || parts[0] == parts[1] {
+		return fmt.Errorf("%s is not a linked worktree but Git uses %q as its working tree", worktreePath, top)
+	}
+	ext, _ := runGit(worktreePath, "config", "--type=bool", "--get", "extensions.worktreeConfig")
+	if ext != "true" {
+		return fmt.Errorf("Git in %s uses %q as its working tree", worktreePath, top)
+	}
+	if _, err := runGit(worktreePath, "config", "--worktree", "--replace-all", "core.worktree", want); err != nil {
+		return err
+	}
+	top, err = runGit(worktreePath, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	if err != nil {
+		return err
+	}
+	if got, cerr := canonicalPath(top); cerr != nil || got != want {
+		return fmt.Errorf("Git in %s still uses %q as its working tree", worktreePath, top)
+	}
+	return nil
+}
+
+func canonicalPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	return filepath.Clean(abs), nil
+}
+
+// ResetWorktreeToRef binds worktreePath to itself (BindWorktreeToItself), then
+// checks out and hard-resets it to ref without cleaning untracked files.
 func ResetWorktreeToRef(worktreePath, ref string) error {
+	if err := BindWorktreeToItself(worktreePath); err != nil {
+		return err
+	}
 	if _, err := runGit(worktreePath, "checkout", "--detach", "--force", ref); err != nil {
 		return err
 	}
